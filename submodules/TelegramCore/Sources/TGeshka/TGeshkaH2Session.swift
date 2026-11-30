@@ -172,6 +172,17 @@ final class TGeshkaH2Session: TGeshkaH2DownSink {
         return self.receiver.received
     }
 
+    /// The value of X-T-Ack. While a stream from `off` is opening, acks stay at `off`: the gateway drops the bytes
+    /// it has acknowledged and ends the session on a stream from below them (409 bad offset), and through the CDN
+    /// an ack sent after the open request can reach it first.
+    private var ackValue: Int64 {
+        var value = self.receiver.received
+        for (_, stream) in self.streams where stream.resume && !stream.gotHello {
+            value = min(value, stream.off)
+        }
+        return value
+    }
+
     // MARK: Writes
 
     /// Bytes of the up stream in order. The first bytes (the 64-byte init and the first packet) open the session.
@@ -416,7 +427,7 @@ final class TGeshkaH2Session: TGeshkaH2DownSink {
                 if self.closed {
                     return
                 }
-                if self.acks.isDue(received: self.receiver.received, window: self.hello?.window ?? 0) {
+                if self.acks.isDue(received: self.ackValue, window: self.hello?.window ?? 0) {
                     self.sendAck()
                 }
             case .duplicate:
@@ -575,7 +586,7 @@ final class TGeshkaH2Session: TGeshkaH2DownSink {
             guard let self = self, !self.closed else {
                 return
             }
-            if self.acks.isIdleDue(received: self.receiver.received) {
+            if self.acks.isIdleDue(received: self.ackValue) {
                 self.sendAck()
             }
             self.scheduleAckTimer()
@@ -587,7 +598,7 @@ final class TGeshkaH2Session: TGeshkaH2DownSink {
             return
         }
         self.acks.inFlight = true
-        let value = self.receiver.received
+        let value = self.ackValue
         let request = self.request(path: TGeshkaH2Wire.upPath, query: [(name: "s", value: sid)], extraHeaders: [(name: TGeshkaH2Wire.ackHeader, value: String(value))], timeout: self.config.upTimeout)
         self.http.sendUp(request, completion: { [weak self] response, _ in
             guard let self = self, !self.closed else {
@@ -598,7 +609,7 @@ final class TGeshkaH2Session: TGeshkaH2DownSink {
                 self.acks.confirmed(value)
                 self.counters.acks += 1
             }
-            if self.acks.isDue(received: self.receiver.received, window: self.hello?.window ?? 0) {
+            if self.acks.isDue(received: self.ackValue, window: self.hello?.window ?? 0) {
                 self.sendAck()
             }
         })
@@ -621,7 +632,7 @@ final class TGeshkaH2Session: TGeshkaH2DownSink {
         guard let sid = self.sid, !self.closed else {
             return
         }
-        let ack = self.receiver.received
+        let ack = self.ackValue
         var extra: [(name: String, value: String)] = [(name: TGeshkaH2Wire.ackHeader, value: String(ack))]
         extra.append(contentsOf: TGeshkaH2Wire.dataHeaders(data))
         let request = self.request(path: TGeshkaH2Wire.upPath, query: [(name: "s", value: sid), (name: "n", value: String(seq))], extraHeaders: extra, timeout: self.config.upTimeout)

@@ -156,6 +156,8 @@ final class FakeGateway: TGeshkaH2Http {
         var openRefusals: [Int] = []
         var resumeStatus: Int?
         var silentOpen = false
+        /// A down request reaches the gateway this much later than it was made; ups made after it can come first.
+        var downDelay = 0.0
         var rotate = 210
         var maxAge = 285
         var ping = 20
@@ -372,22 +374,32 @@ final class FakeGateway: TGeshkaH2Http {
         self.downRequests += 1
         self.checkCommon(request)
         let stream = ServerStream(id: id, sink: sink, started: self.clock.now)
-        let handle = Handle(stream: stream)
+        if self.options.downDelay > 0.0 {
+            _ = self.clock.schedule(after: self.options.downDelay, { [weak self] in
+                self?.serveDown(request, stream: stream)
+            })
+        } else {
+            self.serveDown(request, stream: stream)
+        }
+        return Handle(stream: stream)
+    }
+
+    private func serveDown(_ request: TGeshkaH2Request, stream: ServerStream) {
         let query = Dictionary(request.query.map { ($0.name, $0.value) }, uniquingKeysWith: { a, _ in a })
         if let s = query["s"] {
             self.resumeRequests += 1
             if let status = self.options.resumeStatus {
                 self.refuse(stream, status: status, error: "no session")
-                return handle
+                return
             }
             guard s == self.sid, !self.sessionClosed, let off = query["off"].flatMap({ Int64($0) }) else {
                 self.refuse(stream, status: 410, error: "no session")
-                return handle
+                return
             }
             guard off <= Int64(self.sent.count), off >= self.acked else {
                 self.problems.append("bad offset \(off) (sent \(self.sent.count), acked \(self.acked))")
                 self.refuse(stream, status: 409, error: "bad offset")
-                return handle
+                return
             }
             self.acked = max(self.acked, off)
             let old = self.current
@@ -410,20 +422,20 @@ final class FakeGateway: TGeshkaH2Http {
             stream.helloSent = true
             self.pump(stream)
             self.startTimers(stream)
-            return handle
+            return
         }
         if !self.options.openRefusals.isEmpty {
             let status = self.options.openRefusals.removeFirst()
             self.refuse(stream, status: status, error: status == 503 ? "busy" : "not found", code: status == 503 ? 1013 : nil)
-            return handle
+            return
         }
         if self.options.silentOpen {
-            return handle
+            return
         }
         guard let data = dataFromHeaders(request.headers), data.count >= 64 else {
             self.problems.append("open without 64 bytes")
             self.refuse(stream, status: 400, error: "bad request")
-            return handle
+            return
         }
         if self.sid != nil {
             self.problems.append("second session opened")
@@ -435,7 +447,6 @@ final class FakeGateway: TGeshkaH2Http {
         stream.helloSent = true
         self.appendUpstream(data, skippingInit: true)
         self.startTimers(stream)
-        return handle
     }
 
     func sendUp(_ request: TGeshkaH2Request, completion: @escaping (TGeshkaH2Response?, String?) -> Void) {
@@ -770,6 +781,26 @@ func testRotationsThroughCdn(_ c: Checker) {
     print("  rotations \(counters.rotations), opens \(counters.opens), ups \(counters.ups), acks \(counters.acks), ignored reopens \(counters.ignoredReopens), bytes up \(counters.bytesUp), down \(counters.bytesDown)")
 }
 
+func testAckOvertakesReopen(_ c: Checker) {
+    c.section = "ack overtakes the reopen"
+    // Through the CDN a down request can reach the gateway after ups made later. Their X-T-Ack must not pass
+    // the `off` of that request: the gateway has dropped acknowledged bytes and ends the session (bad offset).
+    var options = FakeGateway.Options()
+    options.downDelay = 0.6
+    let h = Harness(options: options, seed: 17)
+    h.start()
+    h.clock.advance(1.0)
+    h.traffic(duration: 12.0 * 60.0, every: 0.2, maxSize: 800)
+    h.clock.advance(5.0)
+    let counters = h.session.counters
+    c.check(h.failure == nil, "failure \(String(describing: h.failure))")
+    c.check(h.echoMatches, "echo: wrote \(h.written.count), got \(h.received.count)")
+    c.check(counters.rotations >= 3 && counters.resumes == 0, "rotations \(counters.rotations), resumes \(counters.resumes)")
+    c.check(h.server.problems.isEmpty, "server: \(h.server.problems.prefix(3))")
+    c.check(h.server.acked == Int64(h.received.count), "everything acknowledged in the end: \(h.server.acked) of \(h.received.count)")
+    print("  rotations \(counters.rotations), ups \(counters.ups), acks \(counters.acks), bytes down \(counters.bytesDown)")
+}
+
 func testRotationsDirectOrder(_ c: Checker) {
     c.section = "rotations, HELLO before BYE"
     var options = FakeGateway.Options()
@@ -996,6 +1027,7 @@ testDataHeaders(checker)
 testUpQueue(checker)
 testDownState(checker)
 testRotationsThroughCdn(checker)
+testAckOvertakesReopen(checker)
 testRotationsDirectOrder(checker)
 testServerRotateFrameOnly(checker)
 testBrokenStreams(checker)
