@@ -564,7 +564,13 @@ official_communication_notifications_fragment = """
 <key>com.apple.developer.usernotifications.communication</key>
 <true/>
 """
-communication_notifications_fragment = official_communication_notifications_fragment if telegram_bundle_id in official_bundle_ids else ""
+# TGeshka: without this entitlement iOS draws the notification service's INSendMessageIntent as a plain
+# notification with the app icon, not the sender's or the chat's photo. The App IDs ru.tgeshka.app and
+# ru.tgeshka.app.NotificationService have the Communication Notifications capability for it.
+tgeshka_communication_notifications_bundle_ids = [
+    "ru.tgeshka.app",
+]
+communication_notifications_fragment = official_communication_notifications_fragment if telegram_bundle_id in official_bundle_ids + tgeshka_communication_notifications_bundle_ids else ""
 
 official_notification_filtering_fragment = """
 <key>com.apple.developer.usernotifications.filtering</key>
