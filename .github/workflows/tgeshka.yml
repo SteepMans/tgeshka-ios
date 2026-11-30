@@ -77,6 +77,7 @@ jobs:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
           GATEWAY_URL: ${{ secrets.TGESHKA_GATEWAY_URL }}
+          CDN_URL: ${{ secrets.TGESHKA_CDN_URL }}
         run: |
           set -euo pipefail
           for name in TG_API_ID TG_API_HASH APPLE_TEAM_ID; do
@@ -106,6 +107,8 @@ jobs:
           url = os.environ.get("GATEWAY_URL", "").replace('"', '')
           path = "submodules/TelegramCore/Sources/TGeshka/TGeshkaBuildDefaults.swift"
           src = open(path).read().replace('static let gatewayUrl = ""', 'static let gatewayUrl = "%s"' % url)
+          cdn = os.environ.get("CDN_URL", "").replace('"', '')
+          src = src.replace('static let cdnUrl = ""', 'static let cdnUrl = "%s"' % cdn)
           open(path, "w").write(src)
           PY
 

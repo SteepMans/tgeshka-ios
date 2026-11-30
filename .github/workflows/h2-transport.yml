@@ -1,0 +1,46 @@
+name: H2 transport tests
+
+# Unit test of the HTTP transport through the CDN (TGeshkaH2*.swift): Foundation-only Swift, Linux container,
+# no macOS minutes. The e2e harness against the real gateway (Tests/TGeshkaH2/e2e) is only built here: it needs
+# an access key.
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - submodules/TelegramCore/Sources/TGeshka/TGeshkaH2*.swift
+      - Tests/TGeshkaH2/**
+      - .github/workflows/h2-transport.yml
+  pull_request:
+    paths:
+      - submodules/TelegramCore/Sources/TGeshka/TGeshkaH2*.swift
+      - Tests/TGeshkaH2/**
+      - .github/workflows/h2-transport.yml
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container: swift:6.0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            submodules/TelegramCore/Sources/TGeshka
+            Tests/TGeshkaH2
+      - name: Build and run
+        run: |
+          W=submodules/TelegramCore/Sources/TGeshka
+          swiftc -swift-version 6 -warnings-as-errors \
+            $W/TGeshkaH2Wire.swift $W/TGeshkaH2Session.swift Tests/TGeshkaH2/main.swift -o h2_tests
+          ./h2_tests
+      - name: Build the URLSession layer and the e2e harness
+        run: |
+          W=submodules/TelegramCore/Sources/TGeshka
+          swiftc -swift-version 6 -warnings-as-errors -parse-as-library -emit-library -o libh2.so \
+            $W/TGeshkaH2Wire.swift $W/TGeshkaH2Session.swift $W/TGeshkaH2URLSession.swift
+          swiftc -swift-version 5 -warnings-as-errors \
+            $W/TGeshkaH2Wire.swift $W/TGeshkaH2Session.swift $W/TGeshkaH2URLSession.swift Tests/TGeshkaH2/e2e/*.swift -o h2e2e
