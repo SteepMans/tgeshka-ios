@@ -194,6 +194,26 @@ private func formatDate(_ date: Date) -> String {
     return formatter.string(from: date)
 }
 
+/// The path of the connections: directly to the gateway (WebSocket) or through the CDN (HTTP transport); with no
+/// open connection, the path the next one takes first.
+private func tgeshkaRouteText(_ stats: TGeshkaGatewayStats) -> String {
+    if stats.activeDirect > 0 && stats.activeCdn > 0 {
+        return "напрямую и через CDN"
+    }
+    if stats.activeCdn > 0 {
+        return "через CDN"
+    }
+    if stats.activeDirect > 0 {
+        return "напрямую"
+    }
+    switch stats.route {
+    case .direct:
+        return "напрямую"
+    case .cdn:
+        return "через CDN"
+    }
+}
+
 private func tgeshkaSettingsEntries(state: TGeshkaSettingsState, firstRun: Bool, hasPasteboardLink: Bool) -> [TGeshkaSettingsEntry] {
     var entries: [TGeshkaSettingsEntry] = []
     if firstRun {
@@ -235,19 +255,22 @@ private func tgeshkaSettingsEntries(state: TGeshkaSettingsState, firstRun: Bool,
         status = "Нет соединения"
     }
     entries.append(.stateRow(0, "Состояние", status))
+    if TGeshkaGateway.shared.hasKey {
+        entries.append(.stateRow(1, "Соединение", tgeshkaRouteText(stats)))
+    }
     if let handshake = stats.lastHandshakeMs {
-        entries.append(.stateRow(1, "Время подключения", "\(handshake) мс"))
+        entries.append(.stateRow(2, "Время подключения", "\(handshake) мс"))
     }
     var connections = "\(stats.activeConnections)"
     if case let .ok(info) = state.check, info.maxConnections > 0 {
         connections += " (на ключе \(info.activeConnections) из \(info.maxConnections))"
     }
-    entries.append(.stateRow(2, "Соединения", connections))
-    entries.append(.stateRow(3, "Получено", formatBytes(stats.bytesIn)))
-    entries.append(.stateRow(4, "Отправлено", formatBytes(stats.bytesOut)))
+    entries.append(.stateRow(3, "Соединения", connections))
+    entries.append(.stateRow(4, "Получено", formatBytes(stats.bytesIn)))
+    entries.append(.stateRow(5, "Отправлено", formatBytes(stats.bytesOut)))
     if let error = stats.lastError {
         let when = stats.lastErrorDate.flatMap { formatDate($0) } ?? ""
-        entries.append(.stateRow(5, "Последняя ошибка", when.isEmpty ? error : "\(error), \(when)"))
+        entries.append(.stateRow(6, "Последняя ошибка", when.isEmpty ? error : "\(error), \(when)"))
     }
     entries.append(.reconnect("Переподключить"))
 
