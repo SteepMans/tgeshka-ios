@@ -234,6 +234,12 @@ jobs:
           test -f "$RUNNER_TEMP/artifacts/Telegram.ipa" || { tail -200 "$RUNNER_TEMP/build.log"; exit 1; }
           ls -la "$RUNNER_TEMP/artifacts"
 
+      # Photos of the sender or the chat in notifications need the communication notifications entitlement in the
+      # signed app; without it the upload would go through and notifications would show the app icon.
+      - name: Check notification capabilities
+        if: env.MODE == 'release'
+        run: python3 tgeshka/ci/check_ipa.py "$RUNNER_TEMP/artifacts/Telegram.ipa"
+
       - name: Build time
         if: always()
         run: |
