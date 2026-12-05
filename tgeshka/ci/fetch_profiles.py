@@ -7,6 +7,7 @@ Env: ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_PATH, BUNDLE_ID, DIST_CERT_ID.
 import base64
 import json
 import os
+import plistlib
 import sys
 import time
 import urllib.error
@@ -16,6 +17,15 @@ import jwt
 
 SUFFIXES = ["", ".Share", ".NotificationContent", ".NotificationService", ".SiriIntents", ".Widget", ".BroadcastUpload"]
 API = "https://api.appstoreconnect.apple.com"
+# Entitlement each App ID capability puts into a profile, for the capabilities the app's own entitlements ask for:
+# a profile without one fails the signed build.
+CAPABILITY_ENTITLEMENTS = {
+    "USERNOTIFICATIONS_COMMUNICATION": "com.apple.developer.usernotifications.communication",
+}
+# Capabilities the App ID must have, by bundle suffix (Telegram/BUILD requests their entitlements).
+REQUIRED_CAPABILITIES = {
+    "": ["USERNOTIFICATIONS_COMMUNICATION"],
+}
 
 
 def token():
@@ -36,6 +46,23 @@ def call(method, path, body=None):
         return e.code, json.loads(e.read() or b"{}")
 
 
+def profile_entitlements(content):
+    raw = base64.b64decode(content)
+    start, end = raw.find(b"<?xml"), raw.find(b"</plist>")
+    if start < 0 or end < 0:
+        return {}
+    return plistlib.loads(raw[start:end + len(b"</plist>")]).get("Entitlements", {})
+
+
+def create_profile(name, bundle, cert):
+    code, d = call("POST", "/v1/profiles", {"data": {"type": "profiles", "attributes": {"name": name, "profileType": "IOS_APP_STORE"},
+                                                    "relationships": {"bundleId": {"data": {"type": "bundleIds", "id": bundle}},
+                                                                      "certificates": {"data": [{"type": "certificates", "id": cert}]}}}})
+    if code != 201:
+        sys.exit("profile %s: %s %s" % (name, code, [e.get("detail") for e in d.get("errors", [])]))
+    return d["data"]["attributes"]["profileContent"]
+
+
 def main():
     out = sys.argv[1]
     base = os.environ["BUNDLE_ID"]
@@ -48,6 +75,15 @@ def main():
         if not ids:
             sys.exit("bundle id %s is not registered" % ident)
         bundle = ids[0]["id"]
+        code, d = call("GET", "/v1/bundleIds/%s/bundleIdCapabilities" % bundle)
+        if code != 200:
+            sys.exit("capabilities of %s: %s %s" % (ident, code, [e.get("detail") for e in d.get("errors", [])]))
+        capabilities = {x["attributes"].get("capabilityType") for x in d.get("data", [])}
+        missing = [c for c in REQUIRED_CAPABILITIES.get(suffix, []) if c not in capabilities]
+        if missing:
+            sys.exit("App ID %s has no capability %s: enable it in Certificates, Identifiers & Profiles -> Identifiers"
+                     % (ident, ", ".join(missing)))
+        expected = [CAPABILITY_ENTITLEMENTS[c] for c in sorted(capabilities) if c in CAPABILITY_ENTITLEMENTS]
         name = "TGeshka AppStore " + ident
         code, d = call("GET", "/v1/bundleIds/%s/profiles?limit=50" % bundle)
         named = [p for p in d.get("data", []) if p["attributes"]["name"] == name]
@@ -58,16 +94,19 @@ def main():
             call("DELETE", "/v1/profiles/" + p["id"])
         if os.environ.get("RECREATE_PROFILES") == "1":
             profiles = []
+        content = None
         if profiles:
             code, d = call("GET", "/v1/profiles/" + profiles[0]["id"])
             content = d["data"]["attributes"]["profileContent"]
-        else:
-            code, d = call("POST", "/v1/profiles", {"data": {"type": "profiles", "attributes": {"name": name, "profileType": "IOS_APP_STORE"},
-                                                            "relationships": {"bundleId": {"data": {"type": "bundleIds", "id": bundle}},
-                                                                              "certificates": {"data": [{"type": "certificates", "id": cert}]}}}})
-            if code != 201:
-                sys.exit("profile %s: %s %s" % (ident, code, [e.get("detail") for e in d.get("errors", [])]))
-            content = d["data"]["attributes"]["profileContent"]
+            # A profile made before a capability was enabled can stay active without its entitlement: make it anew.
+            if any(e not in profile_entitlements(content) for e in expected):
+                call("DELETE", "/v1/profiles/" + profiles[0]["id"])
+                content = None
+        if content is None:
+            content = create_profile(name, bundle, cert)
+        lacking = [e for e in expected if e not in profile_entitlements(content)]
+        if lacking:
+            sys.exit("profile %s has no %s" % (ident, ", ".join(lacking)))
         with open("%s/profiles/%s.mobileprovision" % (out, ident), "wb") as f:
             f.write(base64.b64decode(content))
         print("profile", ident, "ok")

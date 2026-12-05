@@ -1,0 +1,38 @@
+name: Push payload tests
+
+# Unit test of the notification content built from a decrypted Web Push record: Foundation-only Swift,
+# Linux container, no macOS minutes.
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - submodules/TelegramCore/Sources/TGeshka/TGeshkaWebPushPayload.swift
+      - Tests/TGeshkaWebPushPayload/**
+      - .github/workflows/push-payload-tests.yml
+  pull_request:
+    paths:
+      - submodules/TelegramCore/Sources/TGeshka/TGeshkaWebPushPayload.swift
+      - Tests/TGeshkaWebPushPayload/**
+      - .github/workflows/push-payload-tests.yml
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container: swift:6.0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            submodules/TelegramCore/Sources/TGeshka
+            Tests/TGeshkaWebPushPayload
+      - name: Build and run
+        run: |
+          swiftc -swift-version 6 -warnings-as-errors \
+            submodules/TelegramCore/Sources/TGeshka/TGeshkaWebPushPayload.swift \
+            Tests/TGeshkaWebPushPayload/main.swift -o push_payload_tests
+          ./push_payload_tests
