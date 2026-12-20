@@ -3,6 +3,9 @@ name: TGeshka
 # Apple builds run only on demand: a push of a tag vX.Y.Z builds the signed IPA and uploads it to TestFlight;
 # workflow_dispatch with mode=check builds the app for the simulator without signing (compile check, used for
 # upstream update PRs) and takes a screenshot of the first screen.
+# workflow_dispatch with mode=adhoc signs the IPA with ad hoc profiles for every enabled iPhone of the developer
+# account and keeps it as a run artifact for 7 days, without TestFlight: installation by a direct link. Off a tag the
+# version is the latest v* tag. A phone registered later gets the app only from a new run.
 # A push to main builds both configurations without upload: tags and PR branches can only restore caches of main.
 on:
   push:
@@ -11,10 +14,10 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'check: simulator build and screenshot; release: signed IPA (upload only from a v* tag)'
+        description: 'check: simulator build and screenshot; release: signed IPA (upload only from a v* tag); adhoc: IPA for registered iPhones as an artifact, no TestFlight'
         required: true
         type: choice
-        options: [check, release]
+        options: [check, release, adhoc]
         default: check
 
 permissions:
@@ -33,6 +36,8 @@ jobs:
       cancel-in-progress: false
     env:
       MODE: ${{ matrix.mode }}
+      # The ad hoc build is the release build with other profiles: it shares the release Bazel cache.
+      CACHE_MODE: ${{ matrix.mode == 'adhoc' && 'release' || matrix.mode }}
       BUNDLE_ID: ru.tgeshka.app
       APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
       ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
@@ -57,6 +62,11 @@ jobs:
             fi
             version="${REF_NAME#v}"
             [ "$MODE" = "release" ] && publish=true
+          elif [ "$MODE" = "adhoc" ]; then
+            # The checkout has no tags: ask the remote for the latest vX.Y.Z.
+            tag=$(git ls-remote --tags --refs origin 'v*' | sed 's#.*refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1) || true
+            [ -n "$tag" ] || { echo "::error::No vX.Y.Z tag to take the ad hoc version from"; exit 1; }
+            version="${tag#v}"
           else
             version=0.0.1
           fi
@@ -121,10 +131,10 @@ jobs:
           path: |
             ~/telegram-bazel-cache
             ~/telegram-bazel-repo
-          key: bazel-${{ env.MODE }}-${{ hashFiles('versions.json', 'MODULE.bazel') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: bazel-${{ env.CACHE_MODE }}-${{ hashFiles('versions.json', 'MODULE.bazel') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            bazel-${{ env.MODE }}-${{ hashFiles('versions.json', 'MODULE.bazel') }}-
-            bazel-${{ env.MODE }}-
+            bazel-${{ env.CACHE_MODE }}-${{ hashFiles('versions.json', 'MODULE.bazel') }}-
+            bazel-${{ env.CACHE_MODE }}-
 
       - name: Bazel settings
         run: |
@@ -183,7 +193,7 @@ jobs:
           retention-days: 7
 
       - name: Signing
-        if: env.MODE == 'release'
+        if: env.MODE == 'release' || env.MODE == 'adhoc'
         env:
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
           DIST_CERT_P12: ${{ secrets.DIST_CERT_P12 }}
@@ -218,10 +228,14 @@ jobs:
 
           python3 -m pip install --quiet --break-system-packages pyjwt cryptography || python3 -m pip install --quiet pyjwt cryptography
           mkdir -p "$RUNNER_TEMP/codesigning/certs"
-          python3 tgeshka/ci/fetch_profiles.py "$RUNNER_TEMP/codesigning"
+          if [ "$MODE" = "adhoc" ]; then
+            python3 tgeshka/ci/fetch_profiles.py "$RUNNER_TEMP/codesigning" --adhoc
+          else
+            python3 tgeshka/ci/fetch_profiles.py "$RUNNER_TEMP/codesigning"
+          fi
 
       - name: Release build
-        if: env.MODE == 'release'
+        if: env.MODE == 'release' || env.MODE == 'adhoc'
         run: |
           set -o pipefail
           python3 build-system/Make/Make.py --overrideXcodeVersion --cacheDir ~/telegram-bazel-cache \
@@ -239,6 +253,27 @@ jobs:
       - name: Check notification capabilities
         if: env.MODE == 'release'
         run: python3 tgeshka/ci/check_ipa.py "$RUNNER_TEMP/artifacts/Telegram.ipa"
+
+      # The same check plus the ad hoc profiles; the version, the build and the number of phones go to the summary.
+      - name: Check ad hoc IPA
+        if: env.MODE == 'adhoc'
+        run: |
+          set -o pipefail
+          python3 tgeshka/ci/check_ipa.py --adhoc "$RUNNER_TEMP/artifacts/Telegram.ipa" | tee -a "$GITHUB_STEP_SUMMARY"
+          mkdir -p "$RUNNER_TEMP/adhoc"
+          cp "$RUNNER_TEMP/artifacts/Telegram.ipa" "$RUNNER_TEMP/adhoc/TGeshka-$APP_VERSION-$APP_BUILD.ipa"
+          echo "Ad hoc $APP_VERSION ($APP_BUILD): artifact tgeshka-adhoc-$APP_VERSION-$APP_BUILD, kept 7 days" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep ad hoc IPA
+        if: env.MODE == 'adhoc'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tgeshka-adhoc-${{ env.APP_VERSION }}-${{ env.APP_BUILD }}
+          path: ${{ runner.temp }}/adhoc/TGeshka-${{ env.APP_VERSION }}-${{ env.APP_BUILD }}.ipa
+          if-no-files-found: error
+          retention-days: 7
+          # The IPA is a zip already
+          compression-level: 0
 
       - name: Build time
         if: always()
@@ -258,7 +293,7 @@ jobs:
           path: |
             ~/telegram-bazel-cache
             ~/telegram-bazel-repo
-          key: bazel-${{ env.MODE }}-${{ hashFiles('versions.json', 'MODULE.bazel') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: bazel-${{ env.CACHE_MODE }}-${{ hashFiles('versions.json', 'MODULE.bazel') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload to TestFlight
         if: env.MODE == 'release' && env.PUBLISH == 'true'
